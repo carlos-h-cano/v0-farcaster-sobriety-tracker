@@ -1,226 +1,290 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Trophy, Star, Users, Home, Medal, Crown, CalendarDays, MapPin, BookOpen, ExternalLink } from 'lucide-react'
+import { Trophy, Star, Users, Home, Medal, Crown, CalendarDays, MapPin, BookOpen, ExternalLink, Cloud, Smartphone } from 'lucide-react'
 import { sdk, type Context } from "@farcaster/miniapp-sdk"
+import { daysSober, todayKey } from "@/lib/sobriety"
+
+const STORAGE_KEY = "sobriety-tracker-data"
 
 interface CheckinData {
   lastCheckin: string | null
-  currentStreak: number
+  currentStreak: number // kept for older saved data; days are computed from sobrietyStartDate
   totalPoints: number
   totalCheckins: number
   checkinDates: string[]
-  sobrietyStartDate: string | null // Added sobriety start date
-  isSetupComplete: boolean // Added setup completion flag
+  sobrietyStartDate: string | null
+  isSetupComplete: boolean
+  showOnLeaderboard: boolean
 }
 
-interface LeaderboardUser {
-  id: string
-  username: string
-  currentStreak: number
+interface ServerUser {
+  fid: number
+  sobrietyStartDate: string
+  checkinDates: string[]
+  lastCheckin: string | null
+  totalCheckins: number
   totalPoints: number
+  showOnLeaderboard: boolean
+  username: string | null
+  displayName: string | null
+  pfpUrl: string | null
+}
+
+interface LeaderboardEntry {
   rank: number
-  isCurrentUser?: boolean
+  fid: number
+  username: string | null
+  displayName: string | null
+  pfpUrl: string | null
+  sobrietyStartDate: string
+  totalCheckins: number
+}
+
+interface LeaderboardData {
+  entries: LeaderboardEntry[]
+  totalMembers: number
+  viewerRank: number | null
 }
 
 type View = "tracker" | "leaderboard"
+// loading: working out who the user is · synced: saved to their Farcaster account · local: this device only
+type SyncMode = "loading" | "synced" | "local"
+
+const EMPTY_DATA: CheckinData = {
+  lastCheckin: null,
+  currentStreak: 0,
+  totalPoints: 0,
+  totalCheckins: 0,
+  checkinDates: [],
+  sobrietyStartDate: null,
+  isSetupComplete: false,
+  showOnLeaderboard: true,
+}
+
+function readLocalData(): CheckinData | null {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY)
+    return saved ? { ...EMPTY_DATA, ...JSON.parse(saved) } : null
+  } catch {
+    return null
+  }
+}
+
+function fromServer(user: ServerUser): CheckinData {
+  return {
+    lastCheckin: user.lastCheckin,
+    currentStreak: daysSober(user.sobrietyStartDate),
+    totalPoints: user.totalPoints,
+    totalCheckins: user.totalCheckins,
+    checkinDates: user.checkinDates,
+    sobrietyStartDate: user.sobrietyStartDate,
+    isSetupComplete: true,
+    showOnLeaderboard: user.showOnLeaderboard,
+  }
+}
+
+function profileOf(context: Context.MiniAppContext | null) {
+  const u = context?.user
+  return u ? { username: u.username ?? null, displayName: u.displayName ?? null, pfpUrl: u.pfpUrl ?? null } : null
+}
+
+/** Calls our API with the user's Farcaster Quick Auth token attached. */
+async function api<T>(path: string, body?: unknown): Promise<T> {
+  const res = await sdk.quickAuth.fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`)
+  return data as T
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "Something went wrong"
+}
 
 export default function SobrietyTracker() {
   const [currentView, setCurrentView] = useState<View>("tracker")
-  const [checkinData, setCheckinData] = useState<CheckinData>({
-    lastCheckin: null,
-    currentStreak: 0,
-    totalPoints: 0,
-    totalCheckins: 0,
-    checkinDates: [],
-    sobrietyStartDate: null, // Initialize new fields
-    isSetupComplete: false,
-  })
-  const [isCheckedInToday, setIsCheckedInToday] = useState(false)
+  const [checkinData, setCheckinData] = useState<CheckinData>(EMPTY_DATA)
+  const [hydrated, setHydrated] = useState(false)
+  const [syncMode, setSyncMode] = useState<SyncMode>("loading")
+  const [actionError, setActionError] = useState<string | null>(null)
   const [showCelebration, setShowCelebration] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [setupMode, setSetupMode] = useState<"choose" | "start-today" | "custom-date">("choose")
+  const [editingStart, setEditingStart] = useState(false)
+  const [shareOnLeaderboard, setShareOnLeaderboard] = useState(true)
   const [customStartDate, setCustomStartDate] = useState("")
   const [celebrationParticles, setCelebrationParticles] = useState<Array<{ id: number; delay: number }>>([])
-  const [userContext, setUserContext] = useState<Context.FrameContext | null>(null)
+  const [userContext, setUserContext] = useState<Context.MiniAppContext | null>(null)
+  const [leaderboard, setLeaderboard] = useState<LeaderboardData | null>(null)
+  const [leaderboardLoading, setLeaderboardLoading] = useState(false)
+  const [leaderboardError, setLeaderboardError] = useState<string | null>(null)
 
-  // Mock leaderboard data
-  const generateLeaderboard = (): LeaderboardUser[] => {
-    const mockUsers = [
-      { id: "user1", username: "SoberWarrior", currentStreak: 127, totalPoints: 1850 },
-      { id: "user2", username: "DayByDay", currentStreak: 89, totalPoints: 1340 },
-      { id: "user3", username: "StrongMind", currentStreak: 76, totalPoints: 1180 },
-      { id: "user4", username: "NewBeginning", currentStreak: 45, totalPoints: 720 },
-      { id: "user5", username: "OneStepAhead", currentStreak: 34, totalPoints: 580 },
-      { id: "user6", username: "FreshStart", currentStreak: 28, totalPoints: 450 },
-      { id: "user7", username: "Determined", currentStreak: 21, totalPoints: 350 },
-      { id: "user8", username: "RisingUp", currentStreak: 15, totalPoints: 280 },
-    ]
+  const days = daysSober(checkinData.sobrietyStartDate)
+  const isSynced = syncMode === "synced"
 
-    // Add current user to leaderboard
-    const currentUser: LeaderboardUser = {
-      id: "current",
-      username: "You",
-      currentStreak: checkinData.currentStreak,
-      totalPoints: checkinData.totalPoints,
-      rank: 0,
-      isCurrentUser: true,
-    }
-
-    // Combine and sort by streak first, then by points
-    const allUsers = [...mockUsers, currentUser].sort((a, b) => {
-      if (a.currentStreak !== b.currentStreak) {
-        return b.currentStreak - a.currentStreak
-      }
-      return b.totalPoints - a.totalPoints
-    })
-
-    // Assign ranks
-    return allUsers.map((user, index) => ({
-      ...user,
-      rank: index + 1,
-    }))
-  }
-
-  // Load data from localStorage on component mount
+  // Load what's saved on this device, then (inside Farcaster) load or create the
+  // user's record on the server, uploading any on-device history the first time.
   useEffect(() => {
-    const savedData = localStorage.getItem("sobriety-tracker-data")
-    if (savedData) {
-      const parsed = JSON.parse(savedData)
-      setCheckinData(parsed)
+    const local = readLocalData()
+    if (local) setCheckinData(local)
+    setHydrated(true)
 
-      // Check if already checked in today
-      const today = new Date().toISOString().split("T")[0]
-      setIsCheckedInToday(parsed.lastCheckin === today)
-    }
-  }, [])
-
-  useEffect(() => {
-    // Call SDK ready after the app is fully loaded and ready to display
-    const initializeFarcasterSDK = async () => {
+    const init = async () => {
       try {
+        if (!(await sdk.isInMiniApp())) {
+          setSyncMode("local")
+          return
+        }
         const context = await sdk.context
         setUserContext(context)
-        await sdk.actions.ready()
+        const profile = profileOf(context)
+
+        const { user } = await api<{ user: ServerUser | null }>("/api/me")
+        if (user) {
+          setCheckinData(fromServer(user))
+          // Keep name and picture current on the leaderboard.
+          if (
+            profile &&
+            (profile.username !== user.username ||
+              profile.displayName !== user.displayName ||
+              profile.pfpUrl !== user.pfpUrl)
+          ) {
+            api("/api/me", { profile }).catch(() => {})
+          }
+        } else if (local?.isSetupComplete && local.sobrietyStartDate) {
+          const { user: created } = await api<{ user: ServerUser }>("/api/me", {
+            sobrietyStartDate: local.sobrietyStartDate,
+            showOnLeaderboard: local.showOnLeaderboard,
+            profile,
+            importLocal: local,
+          })
+          setCheckinData(fromServer(created))
+        }
+        setSyncMode("synced")
       } catch (error) {
-        console.error("Failed to initialize Farcaster SDK:", error)
+        console.error("Could not sync with the server:", error)
+        setSyncMode("local")
+      } finally {
+        sdk.actions.ready().catch(() => {})
       }
     }
 
-    initializeFarcasterSDK()
+    // Never leave people stuck on the splash screen if the network is slow.
+    const fallback = setTimeout(() => {
+      setSyncMode((mode) => (mode === "loading" ? "local" : mode))
+      sdk.actions.ready().catch(() => {})
+    }, 8000)
+
+    init().finally(() => clearTimeout(fallback))
   }, [])
 
   useEffect(() => {
-    localStorage.setItem("sobriety-tracker-data", JSON.stringify(checkinData))
-  }, [checkinData])
+    if (hydrated) localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...checkinData, currentStreak: days }))
+  }, [checkinData, hydrated, days])
 
-  const calculateStreakFromStartDate = (startDate: string, checkinDates: string[]) => {
-    const start = new Date(startDate)
-    const today = new Date()
-    const diffTime = today.getTime() - start.getTime()
-    const totalDaysSinceStart = Math.floor(diffTime / (1000 * 60 * 60 * 24))
-
-    // If they haven't checked in today, subtract 1
-    const todayStr = today.toISOString().split("T")[0]
-    const hasCheckedInToday = checkinDates.includes(todayStr)
-
-    return hasCheckedInToday ? totalDaysSinceStart + 1 : totalDaysSinceStart
-  }
-
-  const canCheckinToday = () => {
-    const today = new Date().toISOString().split("T")[0]
-    return checkinData.lastCheckin !== today
-  }
-
-  const calculateStreak = (checkinDates: string[], newDate: string) => {
-    if (checkinData.sobrietyStartDate) {
-      return calculateStreakFromStartDate(checkinData.sobrietyStartDate, [...checkinDates, newDate])
+  const loadLeaderboard = useCallback(async () => {
+    setLeaderboardLoading(true)
+    setLeaderboardError(null)
+    try {
+      const fid = userContext?.user?.fid
+      const res = await fetch(`/api/leaderboard${fid ? `?fid=${fid}` : ""}`, { cache: "no-store" })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || "Could not load the leaderboard")
+      setLeaderboard(data)
+    } catch (error) {
+      setLeaderboardError(errorMessage(error))
+    } finally {
+      setLeaderboardLoading(false)
     }
+  }, [userContext])
 
-    // Original streak calculation for users who started fresh
-    const sortedDates = [...checkinDates, newDate].sort().reverse()
-    let streak = 0
-    let currentDate = new Date(newDate)
+  useEffect(() => {
+    if (currentView === "leaderboard") loadLeaderboard()
+  }, [currentView, loadLeaderboard])
 
-    for (const dateStr of sortedDates) {
-      const checkinDate = new Date(dateStr)
-      const diffTime = currentDate.getTime() - checkinDate.getTime()
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24))
+  const canCheckinToday = () => checkinData.lastCheckin !== todayKey()
 
-      if (diffDays === streak) {
-        streak++
-        currentDate = checkinDate
+  const saveStartDate = async (startDate: string) => {
+    setIsLoading(true)
+    setActionError(null)
+    try {
+      if (isSynced) {
+        const { user } = await api<{ user: ServerUser }>("/api/me", {
+          sobrietyStartDate: startDate,
+          showOnLeaderboard: editingStart ? checkinData.showOnLeaderboard : shareOnLeaderboard,
+          profile: profileOf(userContext),
+        })
+        setCheckinData(fromServer(user))
       } else {
-        break
+        setCheckinData((prev) => ({ ...prev, sobrietyStartDate: startDate, isSetupComplete: true }))
       }
+      setEditingStart(false)
+      setSetupMode("choose")
+      setCustomStartDate("")
+    } catch (error) {
+      setActionError(errorMessage(error))
+    } finally {
+      setIsLoading(false)
     }
-
-    return streak
   }
 
-  const handleStartToday = () => {
-    const today = new Date().toISOString().split("T")[0]
-    const newData: CheckinData = {
-      ...checkinData,
-      sobrietyStartDate: today,
-      isSetupComplete: true,
-      currentStreak: 0,
-    }
-    setCheckinData(newData)
-  }
+  const handleStartToday = () => saveStartDate(todayKey())
 
   const handleCustomStartDate = () => {
     if (!customStartDate) return
-
-    const startDate = new Date(customStartDate)
-    const today = new Date()
-
-    if (startDate > today) {
-      alert("Start date cannot be in the future")
+    if (customStartDate > todayKey()) {
+      setActionError("Start date cannot be in the future")
       return
     }
+    saveStartDate(customStartDate)
+  }
 
-    const initialStreak = calculateStreakFromStartDate(customStartDate, [])
-    const estimatedPoints = Math.floor(initialStreak * 10) // Rough estimate
-
-    const newData: CheckinData = {
-      ...checkinData,
-      sobrietyStartDate: customStartDate,
-      isSetupComplete: true,
-      currentStreak: initialStreak,
-      totalPoints: estimatedPoints,
+  const handleToggleLeaderboard = async () => {
+    const next = !checkinData.showOnLeaderboard
+    setActionError(null)
+    try {
+      const { user } = await api<{ user: ServerUser }>("/api/me", { showOnLeaderboard: next })
+      setCheckinData(fromServer(user))
+      loadLeaderboard()
+    } catch (error) {
+      setActionError(errorMessage(error))
     }
-    setCheckinData(newData)
   }
 
   const handleCheckin = async () => {
     if (!canCheckinToday()) return
-
+    const today = todayKey()
     setIsLoading(true)
+    setActionError(null)
 
-    await new Promise((resolve) => setTimeout(resolve, 1000))
-
-    const today = new Date().toISOString().split("T")[0]
-    const newCheckinDates = [...checkinData.checkinDates, today]
-    const newStreak = calculateStreak(checkinData.checkinDates, today)
-    const pointsEarned = 10
-
-    const newData: CheckinData = {
-      ...checkinData,
-      lastCheckin: today,
-      currentStreak: newStreak,
-      totalPoints: checkinData.totalPoints + pointsEarned,
-      totalCheckins: checkinData.totalCheckins + 1,
-      checkinDates: newCheckinDates,
+    try {
+      if (isSynced) {
+        const { user } = await api<{ user: ServerUser }>("/api/checkin", { date: today })
+        setCheckinData(fromServer(user))
+      } else {
+        setCheckinData((prev) => ({
+          ...prev,
+          lastCheckin: today,
+          totalPoints: prev.totalPoints + 10,
+          totalCheckins: prev.totalCheckins + 1,
+          checkinDates: [...prev.checkinDates, today],
+        }))
+      }
+    } catch (error) {
+      setActionError(errorMessage(error))
+      setIsLoading(false)
+      return
     }
 
-    setCheckinData(newData)
-    setIsCheckedInToday(true)
     setIsLoading(false)
     setShowCelebration(true)
 
@@ -248,34 +312,34 @@ export default function SobrietyTracker() {
       "Your future self will thank you for today's choice.",
     ]
 
-    if (checkinData.currentStreak === 0) {
+    if (days === 0) {
       return "Welcome! Today is the first day of your journey."
     }
 
-    return messages[checkinData.currentStreak % messages.length]
+    return messages[days % messages.length]
   }
 
   const getStreakBadge = () => {
-    if (checkinData.currentStreak >= 1825) return { text: "5+ Year Legend", variant: "default" as const }
-    if (checkinData.currentStreak >= 1460) return { text: "4 Year Master", variant: "default" as const }
-    if (checkinData.currentStreak >= 1095) return { text: "3 Year Warrior", variant: "default" as const }
-    if (checkinData.currentStreak >= 730) return { text: "2 Year Champion", variant: "default" as const }
-    if (checkinData.currentStreak >= 365) return { text: "1 Year Champion", variant: "default" as const }
-    if (checkinData.currentStreak >= 180) return { text: "6 Months Strong", variant: "default" as const }
-    if (checkinData.currentStreak >= 90) return { text: "90 Days Strong", variant: "default" as const }
-    if (checkinData.currentStreak >= 60) return { text: "2 Months", variant: "secondary" as const }
-    if (checkinData.currentStreak >= 30) return { text: "One Month", variant: "secondary" as const }
-    if (checkinData.currentStreak >= 15) return { text: "Two Weeks", variant: "secondary" as const }
-    if (checkinData.currentStreak >= 7) return { text: "One Week", variant: "secondary" as const }
-    if (checkinData.currentStreak >= 3) return { text: "3 Days Strong", variant: "outline" as const }
-    if (checkinData.currentStreak >= 1) return { text: "Getting Started", variant: "outline" as const }
+    if (days >= 1825) return { text: "5+ Year Legend", variant: "default" as const }
+    if (days >= 1460) return { text: "4 Year Master", variant: "default" as const }
+    if (days >= 1095) return { text: "3 Year Warrior", variant: "default" as const }
+    if (days >= 730) return { text: "2 Year Champion", variant: "default" as const }
+    if (days >= 365) return { text: "1 Year Champion", variant: "default" as const }
+    if (days >= 180) return { text: "6 Months Strong", variant: "default" as const }
+    if (days >= 90) return { text: "90 Days Strong", variant: "default" as const }
+    if (days >= 60) return { text: "2 Months", variant: "secondary" as const }
+    if (days >= 30) return { text: "One Month", variant: "secondary" as const }
+    if (days >= 15) return { text: "Two Weeks", variant: "secondary" as const }
+    if (days >= 7) return { text: "One Week", variant: "secondary" as const }
+    if (days >= 3) return { text: "3 Days Strong", variant: "outline" as const }
+    if (days >= 1) return { text: "Getting Started", variant: "outline" as const }
     return null
   }
 
   const formatLastCheckin = () => {
     if (!checkinData.lastCheckin) return "Never"
-    const date = new Date(checkinData.lastCheckin)
-    return date.toLocaleDateString("en-US", {
+    const [y, m, d] = checkinData.lastCheckin.split("-").map(Number)
+    return new Date(y, m - 1, d).toLocaleDateString("en-US", {
       weekday: "short",
       month: "short",
       day: "numeric",
@@ -297,10 +361,10 @@ export default function SobrietyTracker() {
     if (streakBadge) achievements.push(streakBadge)
 
     // Milestone achievements
-    if (checkinData.currentStreak >= 100) achievements.push({ text: "Century Club", variant: "default" as const })
-    if (checkinData.currentStreak >= 500) achievements.push({ text: "500 Day Hero", variant: "default" as const })
-    if (checkinData.currentStreak >= 1000) achievements.push({ text: "1000 Day Legend", variant: "default" as const })
-    if (checkinData.currentStreak >= 1500) achievements.push({ text: "1500 Day Master", variant: "default" as const })
+    if (days >= 100) achievements.push({ text: "Century Club", variant: "default" as const })
+    if (days >= 500) achievements.push({ text: "500 Day Hero", variant: "default" as const })
+    if (days >= 1000) achievements.push({ text: "1000 Day Legend", variant: "default" as const })
+    if (days >= 1500) achievements.push({ text: "1500 Day Master", variant: "default" as const })
 
     // Consistency achievements
     if (checkinData.totalCheckins >= 10) achievements.push({ text: "Consistent", variant: "secondary" as const })
@@ -308,7 +372,7 @@ export default function SobrietyTracker() {
     if (checkinData.totalCheckins >= 100) achievements.push({ text: "Committed", variant: "secondary" as const })
 
     // Special achievements
-    if (checkinData.currentStreak >= 365 && checkinData.totalCheckins >= 300) {
+    if (days >= 365 && checkinData.totalCheckins >= 300) {
       achievements.push({ text: "Sobriety Champion", variant: "default" as const })
     }
 
@@ -316,32 +380,35 @@ export default function SobrietyTracker() {
   }
 
   const getLevel = () => {
-    if (checkinData.currentStreak >= 1825)
-      return { level: 10, title: "Sobriety Master", nextLevel: null, daysToNext: 0 }
-    if (checkinData.currentStreak >= 1460)
-      return { level: 9, title: "Legendary", nextLevel: 10, daysToNext: 1825 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 1095)
-      return { level: 8, title: "Champion", nextLevel: 9, daysToNext: 1460 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 730)
-      return { level: 7, title: "Warrior", nextLevel: 8, daysToNext: 1095 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 365)
-      return { level: 6, title: "Hero", nextLevel: 7, daysToNext: 730 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 180)
-      return { level: 5, title: "Strong", nextLevel: 6, daysToNext: 365 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 90)
-      return { level: 4, title: "Committed", nextLevel: 5, daysToNext: 180 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 60)
-      return { level: 3, title: "Steady", nextLevel: 4, daysToNext: 90 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 30)
-      return { level: 2, title: "Rising", nextLevel: 3, daysToNext: 60 - checkinData.currentStreak }
-    if (checkinData.currentStreak >= 7)
-      return { level: 1, title: "Starter", nextLevel: 2, daysToNext: 30 - checkinData.currentStreak }
-    return { level: 0, title: "Beginning", nextLevel: 1, daysToNext: 7 - checkinData.currentStreak }
+    if (days >= 1825) return { level: 10, title: "Sobriety Master", nextLevel: null, daysToNext: 0 }
+    if (days >= 1460) return { level: 9, title: "Legendary", nextLevel: 10, daysToNext: 1825 - days }
+    if (days >= 1095) return { level: 8, title: "Champion", nextLevel: 9, daysToNext: 1460 - days }
+    if (days >= 730) return { level: 7, title: "Warrior", nextLevel: 8, daysToNext: 1095 - days }
+    if (days >= 365) return { level: 6, title: "Hero", nextLevel: 7, daysToNext: 730 - days }
+    if (days >= 180) return { level: 5, title: "Strong", nextLevel: 6, daysToNext: 365 - days }
+    if (days >= 90) return { level: 4, title: "Committed", nextLevel: 5, daysToNext: 180 - days }
+    if (days >= 60) return { level: 3, title: "Steady", nextLevel: 4, daysToNext: 90 - days }
+    if (days >= 30) return { level: 2, title: "Rising", nextLevel: 3, daysToNext: 60 - days }
+    if (days >= 7) return { level: 1, title: "Starter", nextLevel: 2, daysToNext: 30 - days }
+    return { level: 0, title: "Beginning", nextLevel: 1, daysToNext: 7 - days }
   }
 
-  const leaderboard = generateLeaderboard()
+  const errorBanner = actionError && (
+    <div className="rounded-lg border-2 border-destructive/50 bg-destructive/10 px-4 py-3 text-sm text-destructive text-center">
+      {actionError}
+    </div>
+  )
 
-  if (!checkinData.isSetupComplete) {
+  if (!hydrated || syncMode === "loading") {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center space-y-4">
+        <img src="/images/sober-logo.png" alt="Sober" className="h-24 w-auto object-contain" />
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
+      </div>
+    )
+  }
+
+  if (!checkinData.isSetupComplete || editingStart) {
     if (setupMode === "choose") {
       return (
         <div className="min-h-screen bg-background p-4">
@@ -352,7 +419,9 @@ export default function SobrietyTracker() {
               </div>
               <div className="space-y-2">
                 <h1 className="text-3xl font-bold text-foreground retro-text-shadow">Welcome!</h1>
-                <p className="text-muted-foreground text-lg">Let's set up your sobriety tracking</p>
+                <p className="text-muted-foreground text-lg">
+                  {editingStart ? "Update your sobriety start date" : "Let's set up your sobriety tracking"}
+                </p>
               </div>
             </div>
 
@@ -385,9 +454,30 @@ export default function SobrietyTracker() {
                       <div className="text-sm opacity-70">Enter my actual start date</div>
                     </div>
                   </button>
+
+                  {isSynced && !editingStart && (
+                    <label className="flex items-start space-x-3 rounded-lg border-2 border-border p-3 text-left cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={shareOnLeaderboard}
+                        onChange={(e) => setShareOnLeaderboard(e.target.checked)}
+                        className="mt-1 h-4 w-4 accent-current"
+                      />
+                      <span className="text-sm text-muted-foreground">
+                        Show my Farcaster name and days sober on the community leaderboard. You can change this
+                        anytime.
+                      </span>
+                    </label>
+                  )}
                 </CardContent>
               </Card>
             </div>
+
+            {editingStart && (
+              <Button variant="outline" onClick={() => setEditingStart(false)} className="w-full">
+                Cancel
+              </Button>
+            )}
           </div>
         </div>
       )
@@ -415,17 +505,19 @@ export default function SobrietyTracker() {
                     <div className="text-2xl font-bold text-primary retro-text-shadow">Day 0</div>
                     <div className="text-base text-muted-foreground">Ready to start your sobriety journey</div>
                   </div>
+                  {errorBanner}
                   <button
-                    className="retro-button w-full h-12 rounded-lg text-primary-foreground font-bold text-lg transition-all duration-200 hover:scale-105"
+                    className="retro-button w-full h-12 rounded-lg text-primary-foreground font-bold text-lg transition-all duration-200 hover:scale-105 disabled:opacity-50"
                     onClick={handleStartToday}
+                    disabled={isLoading}
                   >
-                    <span className="relative z-10">Begin My Journey</span>
+                    <span className="relative z-10">{isLoading ? "Saving..." : "Begin My Journey"}</span>
                   </button>
                 </CardContent>
               </Card>
             </div>
 
-            <Button variant="outline" onClick={() => setSetupMode("choose")} className="w-full">
+            <Button variant="outline" onClick={() => { setSetupMode("choose"); setActionError(null) }} className="w-full">
               Back to Options
             </Button>
           </div>
@@ -465,7 +557,7 @@ export default function SobrietyTracker() {
                       type="date"
                       value={customStartDate}
                       onChange={(e) => setCustomStartDate(e.target.value)}
-                      max={new Date().toISOString().split("T")[0]}
+                      max={todayKey()}
                       className="h-12 text-base border-2 border-border focus:border-accent"
                     />
                   </div>
@@ -476,7 +568,7 @@ export default function SobrietyTracker() {
                         <CardContent className="pt-4">
                           <div className="text-center">
                             <div className="text-3xl font-bold text-primary retro-text-shadow">
-                              {calculateStreakFromStartDate(customStartDate, [])}
+                              {daysSober(customStartDate)}
                             </div>
                             <div className="text-sm text-muted-foreground">Days since you started</div>
                           </div>
@@ -485,18 +577,19 @@ export default function SobrietyTracker() {
                     </div>
                   )}
 
+                  {errorBanner}
                   <button
                     className="retro-button w-full h-12 rounded-lg text-primary-foreground font-bold text-lg transition-all duration-200 hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed"
                     onClick={handleCustomStartDate}
-                    disabled={!customStartDate}
+                    disabled={!customStartDate || isLoading}
                   >
-                    <span className="relative z-10">Continue with This Date</span>
+                    <span className="relative z-10">{isLoading ? "Saving..." : "Continue with This Date"}</span>
                   </button>
                 </CardContent>
               </Card>
             </div>
 
-            <Button variant="outline" onClick={() => setSetupMode("choose")} className="w-full">
+            <Button variant="outline" onClick={() => { setSetupMode("choose"); setActionError(null) }} className="w-full">
               Back to Options
             </Button>
           </div>
@@ -506,6 +599,12 @@ export default function SobrietyTracker() {
   }
 
   if (currentView === "leaderboard") {
+    const myFid = userContext?.user?.fid
+    const entries = leaderboard?.entries ?? []
+    const avgDays = entries.length
+      ? Math.round(entries.reduce((sum, e) => sum + daysSober(e.sobrietyStartDate), 0) / entries.length)
+      : 0
+
     return (
       <div className="min-h-screen bg-background p-4">
         <div className="max-w-md mx-auto space-y-6">
@@ -522,80 +621,53 @@ export default function SobrietyTracker() {
             </div>
           </div>
 
-          {userContext?.user && (
-            <div className="retro-card rounded-xl p-1">
-              <Card className="border-0 bg-transparent">
-                <CardContent className="pt-4 pb-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center space-x-3">
-                      {userContext.user.pfpUrl && (
-                        <img 
-                          src={userContext.user.pfpUrl || "/placeholder.svg"} 
-                          alt={userContext.user.displayName || userContext.user.username || "User"} 
-                          className="w-10 h-10 rounded-full border-2 border-accent"
-                        />
+          {errorBanner}
+
+          <div className="retro-card rounded-xl p-1 retro-glow">
+            <Card className="border-0 bg-gradient-to-br from-accent/10 to-primary/10">
+              <CardContent className="pt-6 space-y-4">
+                {!isSynced ? (
+                  <div className="text-center text-muted-foreground">
+                    Open Sober inside Farcaster to join the leaderboard. Your progress is saved on this device for
+                    now.
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center space-x-3">
+                        {userContext?.user?.pfpUrl && (
+                          <img
+                            src={userContext.user.pfpUrl}
+                            alt=""
+                            className="w-10 h-10 rounded-full border-2 border-accent object-cover"
+                          />
+                        )}
+                        <div>
+                          <div className="font-bold text-lg text-accent-foreground">
+                            {checkinData.showOnLeaderboard ? "Your Rank" : "You're hidden"}
+                          </div>
+                          <div className="text-sm text-muted-foreground">
+                            {days} days • {checkinData.totalCheckins} check-ins
+                          </div>
+                        </div>
+                      </div>
+                      {checkinData.showOnLeaderboard && leaderboard?.viewerRank && (
+                        <Badge variant="secondary" className="text-lg px-3 py-1">
+                          #{leaderboard.viewerRank}
+                        </Badge>
                       )}
-                      <div>
-                        <div className="font-bold text-lg text-foreground">
-                          {userContext.user.displayName || userContext.user.username || "Anonymous"}
-                        </div>
-                        <div className="text-sm text-muted-foreground">
-                          @{userContext.user.username || "unknown"}
-                        </div>
-                      </div>
                     </div>
-                    <Badge variant="secondary" className="text-sm px-3 py-1">
-                      FID: {userContext.user.fid}
-                    </Badge>
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          {leaderboard.find((u) => u.isCurrentUser) && (
-            <div className="retro-card rounded-xl p-1 retro-glow">
-              <Card className="border-0 bg-gradient-to-br from-accent/10 to-primary/10">
-                <CardContent className="pt-6">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center space-x-3">
-                      {getRankIcon(leaderboard.find((u) => u.isCurrentUser)!.rank)}
-                      <div>
-                        <div className="font-bold text-lg text-accent-foreground">Your Rank</div>
-                        <div className="text-sm text-muted-foreground">
-                          {leaderboard.find((u) => u.isCurrentUser)!.currentStreak} days •{" "}
-                          {leaderboard.find((u) => u.isCurrentUser)!.totalPoints} points
-                        </div>
-                      </div>
-                    </div>
-                    <Badge variant="secondary" className="text-lg px-3 py-1">
-                      #{leaderboard.find((u) => u.isCurrentUser)!.rank}
-                    </Badge>
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          <div className="retro-card rounded-xl p-1">
-            <Card className="border-0 bg-transparent">
-              <CardHeader>
-                <CardTitle className="text-xl">Top Performers</CardTitle>
-                <CardDescription className="text-base">Ranked by current streak and total points</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 gap-4 text-center">
-                  <div>
-                    <div className="text-3xl font-bold text-primary retro-text-shadow">{leaderboard.length}</div>
-                    <div className="text-sm text-muted-foreground">Active Members</div>
-                  </div>
-                  <div>
-                    <div className="text-3xl font-bold text-accent retro-text-shadow">
-                      {Math.round(leaderboard.reduce((sum, user) => sum + user.currentStreak, 0) / leaderboard.length)}
-                    </div>
-                    <div className="text-sm text-muted-foreground">Avg Streak</div>
-                  </div>
-                </div>
+                    <label className="flex items-center justify-between text-sm text-muted-foreground cursor-pointer">
+                      <span>Show me on the leaderboard</span>
+                      <input
+                        type="checkbox"
+                        checked={checkinData.showOnLeaderboard}
+                        onChange={handleToggleLeaderboard}
+                        className="h-4 w-4"
+                      />
+                    </label>
+                  </>
+                )}
               </CardContent>
             </Card>
           </div>
@@ -608,16 +680,87 @@ export default function SobrietyTracker() {
               <CardContent>
                 <div className="grid grid-cols-2 gap-4 text-center">
                   <div>
-                    <div className="text-3xl font-bold text-primary retro-text-shadow">{leaderboard.length}</div>
-                    <div className="text-sm text-muted-foreground">Active Members</div>
+                    <div className="text-3xl font-bold text-primary retro-text-shadow">
+                      {leaderboard?.totalMembers ?? "–"}
+                    </div>
+                    <div className="text-sm text-muted-foreground">Members</div>
                   </div>
                   <div>
-                    <div className="text-3xl font-bold text-accent retro-text-shadow">
-                      {Math.round(leaderboard.reduce((sum, user) => sum + user.currentStreak, 0) / leaderboard.length)}
-                    </div>
-                    <div className="text-sm text-muted-foreground">Avg Streak</div>
+                    <div className="text-3xl font-bold text-accent retro-text-shadow">{leaderboard ? avgDays : "–"}</div>
+                    <div className="text-sm text-muted-foreground">Avg Days Sober</div>
                   </div>
                 </div>
+              </CardContent>
+            </Card>
+          </div>
+
+          <div className="retro-card rounded-xl p-1">
+            <Card className="border-0 bg-transparent">
+              <CardHeader>
+                <CardTitle className="text-xl">Top Performers</CardTitle>
+                <CardDescription className="text-base">Ranked by days sober</CardDescription>
+              </CardHeader>
+              <CardContent>
+                {leaderboardLoading && !leaderboard ? (
+                  <div className="flex justify-center py-6">
+                    <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary"></div>
+                  </div>
+                ) : leaderboardError ? (
+                  <div className="text-center space-y-3 py-2">
+                    <div className="text-sm text-muted-foreground">{leaderboardError}</div>
+                    <Button variant="outline" onClick={loadLeaderboard}>
+                      Try again
+                    </Button>
+                  </div>
+                ) : entries.length === 0 ? (
+                  <div className="text-center text-muted-foreground py-4">
+                    No one is on the leaderboard yet. Check in to be the first!
+                  </div>
+                ) : (
+                  <ul className="space-y-2">
+                    {entries.map((entry) => {
+                      const isMe = entry.fid === myFid
+                      const name = entry.displayName || entry.username || `FID ${entry.fid}`
+                      return (
+                        <li key={entry.fid}>
+                          <button
+                            onClick={() => sdk.actions.viewProfile({ fid: entry.fid }).catch(() => {})}
+                            className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
+                              isMe ? "border-2 border-accent bg-accent/10" : "hover:bg-secondary/50"
+                            }`}
+                          >
+                            <div className="flex items-center space-x-3 min-w-0">
+                              <div className="w-8 flex justify-center shrink-0">{getRankIcon(entry.rank)}</div>
+                              {entry.pfpUrl ? (
+                                <img
+                                  src={entry.pfpUrl}
+                                  alt=""
+                                  className="w-9 h-9 rounded-full object-cover shrink-0"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <div className="w-9 h-9 rounded-full bg-secondary shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-semibold truncate">
+                                  {name}
+                                  {isMe && <span className="text-muted-foreground font-normal"> (you)</span>}
+                                </div>
+                                {entry.username && (
+                                  <div className="text-xs text-muted-foreground truncate">@{entry.username}</div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 pl-2">
+                              <div className="font-bold text-primary">{daysSober(entry.sobrietyStartDate)}</div>
+                              <div className="text-xs text-muted-foreground">days</div>
+                            </div>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
               </CardContent>
             </Card>
           </div>
@@ -657,7 +800,7 @@ export default function SobrietyTracker() {
                   <div className="flex items-center justify-center space-x-2">
                     <Star className="h-6 w-6 animate-spin text-yellow-300" />
                     <span className="font-bold text-lg retro-text-shadow animate-pulse">
-                      🎉 Congratulations! Day {checkinData.currentStreak} complete! 🎉
+                      🎉 Congratulations! Day {days} complete! 🎉
                     </span>
                     <Star className="h-6 w-6 animate-spin text-yellow-300" />
                   </div>
@@ -695,7 +838,7 @@ export default function SobrietyTracker() {
             <CardHeader>
               <CardTitle className="text-7xl text-primary retro-text-shadow flex items-center justify-center space-x-3">
                 <Trophy className="h-16 w-16 drop-shadow-lg" />
-                <span>{checkinData.currentStreak}</span>
+                <span>{days}</span>
               </CardTitle>
               <CardDescription className="text-xl font-semibold">Days Sober</CardDescription>
             </CardHeader>
@@ -763,6 +906,11 @@ export default function SobrietyTracker() {
                 </div>
               )}
               <div className="mt-3 text-sm text-muted-foreground">Last check-in: {formatLastCheckin()}</div>
+              {actionError && <div className="mt-3">{errorBanner}</div>}
+              <div className="mt-2 flex items-center justify-center space-x-1 text-xs text-muted-foreground">
+                {isSynced ? <Cloud className="h-3 w-3" /> : <Smartphone className="h-3 w-3" />}
+                <span>{isSynced ? "Saved to your Farcaster account" : "Saved on this device only"}</span>
+              </div>
             </CardContent>
           </Card>
         </div>
@@ -780,17 +928,17 @@ export default function SobrietyTracker() {
                     {achievement.text}
                   </Badge>
                 ))}
-                {checkinData.currentStreak < 15 && (
+                {days < 15 && (
                   <Badge variant="outline" className="text-sm px-3 py-1 font-semibold opacity-50">
                     Two Weeks (Coming Soon)
                   </Badge>
                 )}
-                {checkinData.currentStreak >= 15 && checkinData.currentStreak < 30 && (
+                {days >= 15 && days < 30 && (
                   <Badge variant="outline" className="text-sm px-3 py-1 font-semibold opacity-50">
                     One Month (Coming Soon)
                   </Badge>
                 )}
-                {checkinData.currentStreak >= 30 && checkinData.currentStreak < 60 && (
+                {days >= 30 && days < 60 && (
                   <Badge variant="outline" className="text-sm px-3 py-1 font-semibold opacity-50">
                     Two Months (Coming Soon)
                   </Badge>
@@ -807,6 +955,17 @@ export default function SobrietyTracker() {
           >
             <Users className="h-4 w-4" />
             <span>Leaderboard</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActionError(null)
+              setSetupMode("choose")
+              setEditingStart(true)
+            }}
+            className="text-sm text-muted-foreground underline underline-offset-4"
+          >
+            Change my start date
           </button>
 
           <div className="flex flex-col space-y-3 w-full max-w-sm">
